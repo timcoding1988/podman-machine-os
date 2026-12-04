@@ -10,7 +10,12 @@ permissions: {}
 jobs:
   exchange:
     if: github.repository == 'timcoding1988/podman-machine-os'
+    name: Exchange with audience ${{ matrix.audience }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        audience: [default, quay]
     timeout-minutes: 5
     environment:
       name: release
@@ -24,14 +29,21 @@ jobs:
         shell: bash
         env:
           QUAY_USER: ${{ secrets.QUAY_USER }}
+          REQUESTED_AUDIENCE: ${{ matrix.audience }}
         run: |
+          request_url=$ACTIONS_ID_TOKEN_REQUEST_URL
+          expected_audience=https://github.com/timcoding1988
+          if [[ "$REQUESTED_AUDIENCE" == quay ]]; then
+            request_url+="&audience=quay"
+            expected_audience=quay
+          fi
           oidc=$(curl --silent --show-error --fail \
             -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=quay" | jq -er '.value | strings | select(length > 0)')
+            "$request_url" | jq -er '.value | strings | select(length > 0)')
           echo "::add-mask::$oidc"
           echo 'GitHub OIDC claims:'
-          jq -Rce 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson |
-            select(.aud == "quay") | {iss, sub, aud}' <<<"$oidc"
+          jq -Rce --arg expected "$expected_audience" 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson |
+            select(.aud == $expected) | {iss, sub, aud}' <<<"$oidc"
 
           if [[ "$QUAY_USER" != *+* ]]; then
             echo '::error::QUAY_USER must contain a Quay organization robot name (organization+robot).'
