@@ -1,0 +1,61 @@
+name: Quay OIDC diagnostics
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/quay-oidc-diagnostics
+
+permissions: {}
+
+jobs:
+  exchange:
+    if: >-
+      github.repository == 'timcoding1988/podman-machine-os' ||
+      (github.repository == 'podman-container-tools/podman-machine-os' &&
+      github.event_name == 'workflow_dispatch')
+    name: Exchange with deployment=${{ matrix.deployment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        deployment: [false, true]
+    environment:
+      name: ${{ github.repository_owner == 'timcoding1988' && 'release' || 'quay' }}
+      deployment: ${{ matrix.deployment }}
+    permissions:
+      id-token: write
+    container:
+      image: ghcr.io/podman-container-tools/podman-machine-os-ci:20261006t125107z@sha256:bb129c520d0148f363af50c07354d832d3268a60e2ee24f12dba40edbd0d0012
+    steps:
+      - name: Report OIDC claims and exchange token
+        shell: bash
+        env:
+          QUAY_USER: ${{ secrets.QUAY_USER }}
+        run: |
+          oidc=$(curl --silent --show-error --fail \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er '.value | strings | select(length > 0)')
+          echo "::add-mask::$oidc"
+          echo 'GitHub OIDC claims:'
+          jq -Rce 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson |
+            {iss, sub, aud, environment, repository, ref, event_name, workflow_ref, job_workflow_ref}' <<<"$oidc"
+
+          if [[ "$QUAY_USER" != *+* ]]; then
+            echo '::error::QUAY_USER must contain a Quay organization robot name (organization+robot).'
+            exit 1
+          fi
+
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+          status=$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
+            --user "$QUAY_USER:$oidc" https://quay.io/oauth2/federation/robot/token)
+          echo "Quay responded with HTTP $status"
+          if [[ "$status" != 200 ]]; then
+            jq -c '{message, error, error_description} | with_entries(select(.value | type == "string"))' \
+              "$response" || echo 'Quay returned a response that could not be parsed as JSON.'
+            exit 1
+          fi
+          jq -e '.token | type == "string" and length > 0' "$response" >/dev/null
+          echo 'Quay issued a robot token.'
